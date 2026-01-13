@@ -1,0 +1,127 @@
+================================================================================
+          ARCHITECTURE DOCUMENTATION: LSM-TREE KEY-VALUE STORE
+================================================================================
+
+1. OVERVIEW
+--------------------------------------------------------------------------------
+We have built a persistent Key-Value Store based on the "Log-Structured Merge-Tree" 
+(LSM-Tree) architecture. This is the same design used by modern databases like 
+LevelDB, RocksDB, and Cassandra.
+
+The Core Problem Solved:
+Standard file writing is slow if you jump around the disk (Random I/O). 
+Our design ensures that 99% of disk writes are "Sequential" (appending to the end 
+of a file), which maximizes performance on both HDDs and SSDs.
+
+2. THE THREE PILLARS (COMPONENTS)
+--------------------------------------------------------------------------------
+
+A. The MemTable (The "Inbox")
+   - Location: RAM (Volatile Memory).
+   - Implementation: std::map<string, string>.
+   - Purpose: 
+     Acts as a buffer. New writes land here first. Because it is in memory, 
+     writes are instant. The map keeps keys sorted (e.g., Apple, Banana, Carrot) 
+     automatically, which is crucial for the next steps.
+
+B. The WAL - Write Ahead Log (The "Receipt Book")
+   - Location: Disk (e.g., "wal/log_100.wal").
+   - Implementation: Append-only binary file.
+   - Purpose: 
+     Durability. Since RAM is lost when power fails, we cannot trust the MemTable 
+     alone. Before putting data in RAM, we append it to the WAL.
+     If the DB crashes, we read the WAL to rebuild the MemTable.
+
+C. The SSTable - Sorted String Table (The "Filing Cabinet")
+   - Location: Disk (e.g., "data/1000.sst").
+   - Implementation: Immutable, sorted binary file.
+   - Purpose: 
+     Long-term storage. When the MemTable gets full, we dump it to an SSTable. 
+     Once written, this file is NEVER modified (Immutable).
+
+3. THE BINARY FILE FORMATS
+--------------------------------------------------------------------------------
+
+To make the database fast and compact, we do not use text (JSON/CSV). 
+We use a custom Binary Format.
+
+A. SSTable Layout (.sst)
+   ---------------------------------------------------------
+   |  [Block 1]  |  [Block 2]  | ... | [Index] | [Footer]  |
+   ---------------------------------------------------------
+
+   1. Data Blocks (4KB chunks):
+      - Stores Key-Values directly.
+      - Format: [Key Size][Key][Value Size][Value]...
+      - Sorted internally.
+
+   2. Index Block (The "Table of Contents"):
+      - To avoid scanning the whole file, we keep a sparse index.
+      - It maps: "First Key of Block" -> "Offset in File".
+      - Example: "Apple" starts at byte 0; "Carrot" starts at byte 4096.
+      - Loaded into RAM when the file opens.
+
+   3. Footer (Fixed 24 Bytes at End-of-File):
+      - The Reader jumps here first.
+      - Contains: [Index Offset (8B)] [Index Size (8B)] [Magic Number (8B)].
+      - Tells the reader where to find the Index.
+
+B. WAL Layout (.wal)
+   ---------------------------------------------------------
+   | [Entry 1] | [Entry 2] | [Entry 3] | ...
+   ---------------------------------------------------------
+   - Format: [Key Size][Key][Value Size][Value]
+   - No index, no sorting. Pure sequential dump.
+
+4. THE LOGIC FLOWS
+--------------------------------------------------------------------------------
+
+A. The Write Path (Client does "Put")
+   1. Append operation to WAL (Disk).
+   2. Insert into MemTable (RAM).
+   3. Check: Is MemTable size > Threshold?
+      - NO: Return Success.
+      - YES: Trigger "Flush".
+
+B. The Flush Process (Moving RAM to Disk)
+   1. Create a new SSTable file (e.g., "data/1001.sst").
+   2. Iterate through the sorted MemTable.
+   3. Pack data into 4KB Blocks.
+   4. Write Blocks, Index, and Footer to disk.
+   5. Clear the MemTable.
+   6. Delete the old WAL file (Data is safe now).
+   7. Create a new WAL file.
+
+C. The Read Path (Client does "Get")
+   1. Check MemTable (Is it in the inbox?).
+      - Found -> Return Value.
+   2. Check SSTables (Is it in the filing cabinet?).
+      - Loop through files from Newest -> Oldest.
+      - For each file:
+        a. Check In-Memory Index (Binary Search).
+        b. If key might be in a block, jump to that offset on disk.
+        c. Read that 4KB block.
+        d. Scan block for key.
+   3. If not found in any file -> Return "Not Found".
+
+D. The Crash Recovery (Startup)
+   1. DB Starts.
+   2. Check "wal/" directory.
+   3. If a log file exists, read it from start to finish.
+   4. Re-insert every entry into the MemTable.
+   5. Database is now back to the exact state before the crash.
+
+5. FILE ORGANIZATION
+--------------------------------------------------------------------------------
+My_Database/
+├── wal/                  (Temporary Logs)
+│   └── log_105.wal       <- Active Log
+│
+└── data/                 (Permanent Storage)
+    ├── 1000.sst          <- Oldest Data
+    ├── 1001.sst
+    ├── 1002.sst
+    ├── 1003.sst
+    └── 1004.sst          <- Newest Data
+
+================================================================================

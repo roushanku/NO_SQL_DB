@@ -1,0 +1,134 @@
+================================================================================
+          COMPACTION ARCHITECTURE: DESIGN, ALGORITHMS & TRADE-OFFS
+================================================================================
+
+# Run db.compact() -- for using compaction
+
+1. INTRODUCTION: THE NEED FOR COMPACTION
+--------------------------------------------------------------------------------
+In an LSM-Tree (Log-Structured Merge-Tree) database, files are immutable. 
+We never modify an existing SSTable file.
+- When you update a key, we write a new entry to a new file.
+- When you delete a key, we write a "tombstone" marker to a new file.
+
+Over time, this creates two critical problems:
+A. Fragmentation (Read Amplification):
+   A single key (e.g., "user_1") might exist in 10 different files. To find the 
+   correct value, a read request must scan all 10 files from newest to oldest. 
+   This destroys read performance.
+
+B. Space Wasting (Space Amplification):
+   If "user_1" was updated 50 times, we are storing 50 versions of the data, 
+   but only the newest one is valid. The other 49 are wasting disk space.
+
+THE SOLUTION: COMPACTION
+Compaction is the background maintenance process that:
+1. Reads multiple small SSTables.
+2. Merges them into one large, sorted SSTable.
+3. Discards obsolete data (overwritten keys and deleted tombstones).
+4. Deletes the old files.
+
+--------------------------------------------------------------------------------
+
+2. THE ALGORITHM: MERGE SORT
+--------------------------------------------------------------------------------
+Since SSTables are already sorted by key, we do NOT need to load all data 
+into RAM to sort it (which would be O(N log N)).
+
+Instead, we use a Merge Algorithm (O(N)), similar to the final step of 
+Merge Sort. We stream data from the input files and write the output sequentially.
+
+There are two primary ways to implement this:
+1. K-Way Merge (Using a Min-Heap).
+2. Iterative Two-Way Merge (Using Two Pointers).
+
+--------------------------------------------------------------------------------
+
+3. STRATEGY COMPARISON: HEAP VS. TWO-POINTER
+--------------------------------------------------------------------------------
+
+OPTION A: K-WAY MERGE (MIN-HEAP)
+--------------------------------
+Logic: 
+Open all K files (e.g., 20 files) simultaneously. Load the first key of each 
+file into a Min-Heap (Priority Queue). Extract the minimum, write to disk, 
+and pull the next key from that file.
+
+Complexity: O(N * log K)
+(N = Total Keys, K = Number of Files)
+
++ PROS:
+  1. Optimal Disk I/O: Every byte is read exactly once and written exactly once.
+  2. Single Pass: Completes the job in one go.
+
+- CONS:
+  1. OS Resource Limits: Requires keeping K file handles open. If K=1000, 
+     you hit the OS "Too Many Open Files" limit (ulimit).
+  2. Memory Overhead: Requires RAM buffers for all K files.
+  3. Complexity: Harder to implement and debug. Requires custom comparator 
+     logic to handle "Key Collision" (ensuring newer files win).
+
+OPTION B: ITERATIVE TWO-WAY MERGE (TWO-POINTER) -- [CHOSEN STRATEGY]
+---------------------------------------------------------------
+Logic:
+Merge File 1 and File 2 -> Temp_A.
+Merge Temp_A and File 3 -> Temp_B.
+Merge Temp_B and File 4 -> Final_Result.
+
+Complexity: O(N * K) 
+(In worst case, data is re-read multiple times. However, for small batches, 
+it behaves like O(N+M)).
+
++ PROS:
+  1. Resource Safety: Only requires 3 open file handles at any time 
+     (Input A, Input B, Output). It never hits OS limits.
+  2. Low Memory: Only needs buffers for 2 files.
+  3. Simplicity: Uses trivial "If A < B" logic. Very easy to debug.
+  4. Robustness: If a merge crashes, you only lose the current step, 
+     not the whole batch.
+
+- CONS:
+  1. Higher I/O: Intermediate files (Temp_A, Temp_B) are written to disk 
+     and read back, creating "Write Amplification".
+
+--------------------------------------------------------------------------------
+
+4. IMPLEMENTATION DETAILS (ITERATIVE APPROACH)
+--------------------------------------------------------------------------------
+We implemented the Iterative Two-Pointer approach for robustness and simplicity.
+
+Phase 1: The Merge Loop
+We maintain a "Base Reader" (initially File 1). We loop through the remaining list:
+1. Create a Reader for the Next File.
+2. Compare Head of Base vs Head of Next:
+   - CASE 1: Key_Base < Key_Next 
+     -> Write Key_Base (Smallest key comes first).
+   - CASE 2: Key_Next < Key_Base 
+     -> Write Key_Next (Smallest key comes first).
+   - CASE 3: Key_Base == Key_Next 
+     -> Write Key_Next. (CRITICAL: Since 'Next' is from a newer file, 
+        its value overrides the old 'Base' value. We discard Key_Base).
+
+3. Write result to a temporary file (e.g., "compaction_step_5001.sst").
+4. Delete the previous temporary Base file to reclaim space immediately.
+5. Set the new file as the Base for the next iteration.
+
+Phase 2: The Final Commit
+Once the loop is finished:
+1. We have one final file containing the fully merged data.
+2. We DELETE all the original source files (1.sst, 2.sst, etc.).
+3. We RENAME the final temp file to a permanent name (e.g., "compacted_100.sst").
+4. We update the Database manifest to read from this new single file.
+
+--------------------------------------------------------------------------------
+
+5. PERFORMANCE IMPACT SUMMARY
+--------------------------------------------------------------------------------
+| Feature          | Before Compaction           | After Compaction          |
+|------------------|-----------------------------|---------------------------|
+| Read Speed (Get) | Slow (Scans 10+ files)      | Fast (Scans 1 file)       |
+| Disk Usage       | High (Stores duplicates)    | Low (Duplicates deleted)  |
+| File Count       | Growing (100+ files)        | Minimal (1 file)          |
+| Logic Complexity | High (Must manage many IDs) | Low (Simple lookups)      |
+
+================================================================================

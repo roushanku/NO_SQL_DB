@@ -4,7 +4,7 @@
 #include <fstream>
 #include <vector>
 #include <string>
-#include <algorithm> // for upper_bound
+#include <algorithm>
 #include "Formats.h"
 #include "BlockReader.h"
 
@@ -21,6 +21,10 @@ public:
 
     ~SSTableReader() {
         if (file_.is_open()) file_.close();
+    }
+
+    std::string filename() const {
+        return filename_;
     }
 
     // 1. Initialization: Open file, read Footer, read Index
@@ -98,6 +102,23 @@ public:
         }
 
         return false; // Key not in this block
+    }
+
+    size_t index_size() const {
+        return index_.size();
+    }
+
+    BlockHandle get_block_handle(int idx) const {
+        return index_[idx].handle;
+    }
+
+    // Move the file reading logic for a block into a public helper
+    std::string read_block(const BlockHandle& handle) {
+        std::string buffer(handle.size, 0);
+        file_.clear(); // Clear any EOF flags
+        file_.seekg(handle.offset);
+        file_.read(&buffer[0], handle.size);
+        return buffer;
     }
 
 private:

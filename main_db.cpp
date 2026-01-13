@@ -4,16 +4,18 @@
 int main() {
     std::string db_folder = "my_database";
     
-    // Set limit to 500 bytes to force multiple flushes
+    // Set limit to 64 bytes to force multiple flushes
     KVStore db(db_folder, 64); 
 
-    std::cout << "--- WRITING DATA ---" << std::endl;
-    for (int i = 0; i < 20; i++) {
-        std::string key = "key_" + std::to_string(i);
-        std::string val = "value_" + std::to_string(i);
-        db.put(key, val);
-        std::cout << "Put: " << key << std::endl;
-    }
+    // std::cout << "--- WRITING DATA ---" << std::endl;
+    // for (int i = 0; i < 100; i++) {
+    //     std::string key = "key_" + std::to_string(i);
+    //     std::string val = "value_" + std::to_string(i);
+    //     db.put(key, val);
+    //     std::cout << "Put: " << key << std::endl;
+    // }
+
+    db.compact();
 
     // // 1. Insert enough data to trigger flushes
     // // "apple" to "grape"

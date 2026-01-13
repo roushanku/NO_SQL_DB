@@ -4,12 +4,13 @@
 #include <map>
 #include <vector>
 #include <string>
-#include <memory>     // for unique_ptr
+#include <memory>     
 #include <filesystem>
 #include <algorithm>
 #include "WAL.h"
 #include "SSTableBuilder.h"
 #include "SSTableReader.h"
+#include "Compaction.h"
 
 namespace fs = std::filesystem;
 
@@ -82,6 +83,92 @@ public:
 
         return false; // Not found anywhere
     }
+
+    // In KVStore.h
+
+void compact() {
+    if (sstables_.size() < 2) return;
+
+    std::cout << "--- Starting Iterative Compaction ---" << std::endl;
+
+    // 1. Keep track of original files (to delete at the end)
+    std::vector<std::string> original_files;
+    for (auto& r : sstables_) original_files.push_back(r->filename());
+
+    // 2. Setup the "Accumulator" (The result of previous merges)
+    // We start with the first file.
+    std::shared_ptr<SSTableReader> base_reader = sstables_[0];
+    
+    // Track intermediate files created so we can delete them
+    std::vector<std::string> temp_files_created;
+
+    // 3. The Loop
+    for (size_t i = 1; i < sstables_.size(); ++i) {
+        std::shared_ptr<SSTableReader> next_reader = sstables_[i];
+        
+        // Generate unique name for this step
+        uint64_t new_id = current_wal_id_ + i + 5000; 
+        std::string output_path = data_dir_ + "/compaction_step_" + std::to_string(new_id) + ".sst";
+
+        std::cout << "Merging: " << base_reader->filename() << " + " << next_reader->filename() 
+                  << " -> " << output_path << std::endl;
+
+        // Merge (O(N+M))
+        Compactor::merge_two_files(base_reader, next_reader, output_path);
+
+        // If 'base_reader' was a temp file from the previous step, delete it now!
+        // We don't need the intermediate steps anymore.
+        std::string old_base_file = base_reader->filename();
+        
+        // Update base to point to the new result
+        base_reader = std::make_shared<SSTableReader>(output_path);
+        base_reader->open();
+        
+        // Add new file to our tracking list
+        temp_files_created.push_back(output_path);
+
+        // cleanup immediate garbage
+        // If the previous base was a "compaction_step" file, delete it from disk immediately.
+        // We check if it starts with our temp prefix to be safe.
+        if (old_base_file.find("compaction_step_") != std::string::npos) {
+             // Close the file first (managed by shared_ptr, but we force drop logic here naturally 
+             // because base_reader was reassigned above).
+             // However, we need to explicitly remove it from disk.
+             fs::remove(old_base_file);
+             std::cout << "  (Deleted intermediate temp file: " << old_base_file << ")" << std::endl;
+        }
+    }
+
+    // 4. Final Cleanup
+    // Now 'base_reader' holds the final result.
+    std::string final_file = base_reader->filename();
+
+    // Clear memory
+    sstables_.clear();
+    sstables_.push_back(base_reader);
+
+    // Delete the Original Source Files (1.sst, 2.sst, etc.)
+    std::cout << "Cleaning up original files..." << std::endl;
+    for (const auto& f : original_files) {
+        if (fs::exists(f)) {
+            fs::remove(f);
+        }
+    }
+
+    // Rename the final temp file to something permanent (Optional but cleaner)
+    std::string permanent_name = data_dir_ + "/compacted_" + std::to_string(current_wal_id_ + 1) + ".sst";
+    
+    // We must close the reader before renaming!
+    sstables_.clear(); // Close handle
+    fs::rename(final_file, permanent_name); // Rename
+    
+    // Re-open nicely
+    auto final_reader = std::make_shared<SSTableReader>(permanent_name);
+    final_reader->open();
+    sstables_.push_back(final_reader);
+
+    std::cout << "--- Compaction Complete. Final File: " << permanent_name << " ---" << std::endl;
+}
 
 private:
     std::string db_dir_;
